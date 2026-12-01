@@ -20,6 +20,7 @@ from flask.views import MethodView
 from loguru import logger
 from pydantic_ai.messages import ModelMessagesTypeAdapter, TextPart
 from pydantic_ai.usage import UsageLimits
+from sqlalchemy import func
 
 from ckanext.chat.bot.agent import (UploadedFile, exception_to_model_response,
                                     user_input_to_model_request)
@@ -110,26 +111,71 @@ MAX_MESSAGE_CONTENT_LENGTH = 50000
 VALID_MESSAGE_KINDS = {"request", "response"}
 
 
+SSO_USERINFO_TIMEOUT = 10
+SSO_USERINFO_ATTEMPTS = 2
+
+
+def _fetch_keycloak_userinfo(userinfo_url: str, access_token: str):
+    """Call the Keycloak userinfo endpoint, retrying once on transient errors.
+
+    Returns the userinfo dict or None. 401/403 are final (token invalid or
+    Keycloak session ended) and are not retried.
+    """
+    verify = toolkit.asbool(toolkit.config.get("ckanext.chat.ssl_verify", True))
+    for attempt in range(1, SSO_USERINFO_ATTEMPTS + 1):
+        try:
+            resp = http_requests.get(
+                userinfo_url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=SSO_USERINFO_TIMEOUT,
+                verify=verify,
+            )
+        except (http_requests.ConnectionError, http_requests.Timeout) as e:
+            logger.warning(f"Keycloak userinfo request failed (attempt {attempt}/{SSO_USERINFO_ATTEMPTS}): {e}")
+            continue
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code in (401, 403):
+            # Keycloak sends the reason in WWW-Authenticate, e.g. error="invalid_token"
+            logger.info(
+                f"Keycloak userinfo rejected token: {resp.status_code} "
+                f"{resp.headers.get('WWW-Authenticate', '')} {resp.text[:200]}"
+            )
+            return None
+        logger.warning(
+            f"Keycloak userinfo returned {resp.status_code} "
+            f"(attempt {attempt}/{SSO_USERINFO_ATTEMPTS}): {resp.text[:200]}"
+        )
+    return None
+
+
 def _try_keycloak_auth(access_token: str):
     """Validate a Keycloak access_token via the userinfo endpoint. Returns CKAN user_id or None."""
     userinfo_url = toolkit.config.get("ckanext.chat.sso_userinfo_url", "")
     if not userinfo_url:
         return None
     try:
-        resp = http_requests.get(
-            userinfo_url,
-            headers={"Authorization": f"Bearer {access_token}"},
-            timeout=5,
-        )
-        if resp.status_code != 200:
+        userinfo = _fetch_keycloak_userinfo(userinfo_url, access_token)
+        if not userinfo:
             return None
-        userinfo = resp.json()
         email = userinfo.get("email")
         if not email:
+            logger.warning(
+                f"Keycloak userinfo has no email claim (sub={userinfo.get('sub')}); "
+                "check that the 'email' scope is granted to the Open WebUI client"
+            )
             return None
-        user = CKANmodel.User.by_email(email)
+        # User.by_email() may return a deleted user that shares the email,
+        # so only consider active accounts.
+        user = (
+            CKANmodel.Session.query(CKANmodel.User)
+            .filter(CKANmodel.User.state == "active")
+            .filter(func.lower(CKANmodel.User.email) == email.lower())
+            .first()
+        )
         if user:
             return user.id
+        logger.warning(f"Keycloak auth: no active CKAN user with email {email}")
         return None
     except Exception as e:
         logger.warning(f"Keycloak auth failed: {e}")

@@ -7,11 +7,16 @@ required_open_webui_version: 0.6.15
 
 from pydantic import BaseModel, Field
 import aiohttp
+import inspect
 import json
 import re
 from datetime import datetime, timezone
 from urllib.parse import urljoin
 import os
+
+
+class _AuthError(Exception):
+    """CKAN rejected the token (HTTP 401). Raised before anything is yielded."""
 
 FORWARD_PARAMS = {
     "messages",
@@ -176,6 +181,8 @@ class Pipe:
                 async with session.post(
                     url, data=form, headers=headers, ssl=self.valves.SSL
                 ) as r:
+                    if r.status == 401:
+                        raise _AuthError(await r.text())
                     r.raise_for_status()
 
                     event_type = None
@@ -246,6 +253,8 @@ class Pipe:
 
             await self._status(__event_emitter__, "Fertig", done=True)
 
+        except _AuthError:
+            raise
         except aiohttp.ClientError as e:
             await self._status(__event_emitter__, f"Fehler: {e}", done=True)
             yield f"Fehler: {e}"
@@ -278,6 +287,8 @@ class Pipe:
                 async with session.post(
                     url, json=filtered_body, headers=headers, ssl=self.valves.SSL
                 ) as r:
+                    if r.status == 401:
+                        raise _AuthError(await r.text())
                     r.raise_for_status()
 
                     buf = ""
@@ -372,6 +383,8 @@ class Pipe:
 
             await self._status(__event_emitter__, "Fertig", done=True)
 
+        except _AuthError:
+            raise
         except aiohttp.ClientError as e:
             await self._status(__event_emitter__, f"Fehler: {e}", done=True)
             yield f"Fehler: {e}"
@@ -387,6 +400,40 @@ class Pipe:
             return oauth_token.get("access_token", "")
         return ""
 
+    async def _force_refresh_oauth_token(self, request, user_id) -> str:
+        """Ask Open WebUI's OAuth manager for a freshly refreshed access_token.
+
+        Best effort: returns "" if the Open WebUI version does not expose the
+        needed API or the refresh token is no longer valid.
+        """
+        if request is None or not user_id:
+            return ""
+        try:
+            manager = request.app.state.oauth_manager
+            session_id = request.cookies.get("oauth_session_id")
+            if not session_id:
+                from open_webui.models.oauth_sessions import OAuthSessions
+
+                sessions = OAuthSessions.get_sessions_by_user_id(user_id)
+                if inspect.isawaitable(sessions):
+                    sessions = await sessions
+                sessions = [
+                    s
+                    for s in (sessions or [])
+                    if not (getattr(s, "provider", "") or "").startswith("mcp:")
+                ]
+                if not sessions:
+                    return ""
+                session_id = max(sessions, key=lambda s: s.updated_at).id
+            token = manager.get_oauth_token(user_id, session_id, force_refresh=True)
+            if inspect.isawaitable(token):
+                token = await token
+            if isinstance(token, dict):
+                return token.get("access_token", "")
+        except Exception as e:
+            print(f"[IWM Pipe] OAuth token refresh failed: {e}")
+        return ""
+
     async def pipe(
         self,
         body: dict,
@@ -395,6 +442,7 @@ class Pipe:
         __files__: list = None,
         __metadata__: dict = None,
         __oauth_token__: dict = None,
+        __request__=None,
     ):
         user_valves = __user__.get("valves", self.user_valves)
         research = (__metadata__ or {}).get("research", False)
@@ -406,19 +454,63 @@ class Pipe:
         has_upload = any(f.get("type") not in ("image",) and f.get("id") for f in files)
 
         token = self._resolve_token(user_valves, __oauth_token__)
+        uses_sso = not user_valves.CKAN_TOKEN
 
-        if has_upload:
-            async for chunk in self._pipe_with_upload(
-                body,
-                user_valves,
-                files,
-                __event_emitter__,
-                research=research,
-                token=token,
-            ):
-                yield chunk
+        if not token and uses_sso:
+            # Open WebUI drops the OAuth session when the Keycloak refresh token
+            # has expired; the Open WebUI login itself stays valid.
+            token = await self._force_refresh_oauth_token(
+                __request__, __user__.get("id")
+            )
+        if not token:
+            msg = (
+                "Keine Anmeldung bei CKAN möglich: Die SSO-Sitzung ist abgelaufen. "
+                "Bitte in Open WebUI ab- und wieder anmelden oder ein CKAN API-Token "
+                "in den Einstellungen der Funktion (CKAN_TOKEN) hinterlegen."
+            )
+            await self._status(__event_emitter__, "Nicht angemeldet", done=True)
+            yield msg
+            return
+
+        def run(tok):
+            if has_upload:
+                return self._pipe_with_upload(
+                    body,
+                    user_valves,
+                    files,
+                    __event_emitter__,
+                    research=research,
+                    token=tok,
+                )
+            return self._pipe_streaming(
+                body, user_valves, __event_emitter__, research=research, token=tok
+            )
+
+        # _AuthError is raised before the first chunk, so a retry cannot
+        # duplicate output.
+        attempts = 2 if uses_sso else 1
+        for attempt in range(attempts):
+            try:
+                async for chunk in run(token):
+                    yield chunk
+                return
+            except _AuthError as e:
+                print(f"[IWM Pipe] CKAN rejected token (attempt {attempt + 1}): {e}")
+                if attempt + 1 < attempts:
+                    refreshed = await self._force_refresh_oauth_token(
+                        __request__, __user__.get("id")
+                    )
+                    if refreshed:
+                        token = refreshed
+                    # else: retry with the same token — CKAN's userinfo call
+                    # may have failed transiently
+
+        if uses_sso:
+            msg = (
+                "CKAN hat das SSO-Token abgelehnt. Bitte in Open WebUI ab- und wieder "
+                "anmelden oder ein CKAN API-Token (CKAN_TOKEN) hinterlegen."
+            )
         else:
-            async for chunk in self._pipe_streaming(
-                body, user_valves, __event_emitter__, research=research, token=token
-            ):
-                yield chunk
+            msg = "CKAN hat das hinterlegte CKAN_TOKEN abgelehnt. Bitte Token prüfen."
+        await self._status(__event_emitter__, "Authentifizierung fehlgeschlagen", done=True)
+        yield msg
